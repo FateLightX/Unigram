@@ -85,7 +85,8 @@ jobs:
     if: needs.check.outputs.changed == 'true'
     runs-on: windows-2025
     timeout-minutes: 350
-    permissions: {}
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
     env:
