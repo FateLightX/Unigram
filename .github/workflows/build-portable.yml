@@ -53,9 +53,11 @@ jobs:
           short_sha="${sha:0:12}"
           tag="portable-${short_sha}"
 
+          release_assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
           if [[ "$FORCE" == "true" ]]; then
             changed=true
-          elif gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          elif grep -qx 'Unigram-Portable-x64.zip' <<<"$release_assets" &&
+               grep -qx 'Unigram-Portable-x64.zip.sha256' <<<"$release_assets"; then
             changed=false
           else
             changed=true
