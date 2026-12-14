@@ -170,11 +170,9 @@ jobs:
           $revision = ([int]$env:GITHUB_RUN_NUMBER % 65534) + 1
           $version = '{0}.{1}.{2}.{3}' -f $now.Year, $now.Month, $now.Day, $revision
 
-          {
-            "version=$version"
-            "winui_commit=$winuiCommit"
-            "tdlib_sha=$tdlibSha"
-          } >> $env:GITHUB_OUTPUT
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "winui_commit=$winuiCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "tdlib_sha=$tdlibSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
           Write-Host "Build version: $version"
           Write-Host "Pinned WinUI commit: $winuiCommit"
@@ -234,6 +232,8 @@ jobs:
         with:
           path: upstream/Libraries/tdjson/x64-windows
           key: tdjson-x64-windows-${{ steps.meta.outputs.tdlib_sha }}-${{ hashFiles('upstream/vcpkg.json', 'upstream/Libraries/vcpkg-ports/webrtc/**', 'upstream/Libraries/tdjson/build.ps1', 'upstream/Libraries/tdjson/tdjson.patch') }}
+          restore-keys: |
+            tdjson-x64-windows-
 
       - name: Restore WinUI XAML output
         id: cache-winui
@@ -241,6 +241,8 @@ jobs:
         with:
           path: upstream/Libraries/winui/x64
           key: winui-x64-${{ steps.meta.outputs.winui_commit }}
+          restore-keys: |
+            winui-x64-
 
       - name: Write Telegram API constants
         shell: pwsh
