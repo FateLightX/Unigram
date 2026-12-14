@@ -194,9 +194,15 @@ jobs:
 
           git -C $vcpkg cat-file -e "$baseline^{commit}" 2>$null
           if ($LASTEXITCODE -ne 0) {
-            git -C $vcpkg fetch --no-tags origin $baseline
+            git -C $vcpkg fetch --no-tags origin
             if ($LASTEXITCODE -ne 0) {
-              git -C $vcpkg fetch --no-tags origin
+              throw 'Fetching vcpkg history failed.'
+            }
+
+            $shallow = (git -C $vcpkg rev-parse --is-shallow-repository | Out-String).Trim()
+            if ($shallow -eq 'true') {
+              git -C $vcpkg fetch --no-tags --unshallow origin
+              if ($LASTEXITCODE -ne 0) { throw 'Unshallowing vcpkg failed.' }
             }
           }
 
