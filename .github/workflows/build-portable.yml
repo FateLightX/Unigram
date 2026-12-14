@@ -1,0 +1,479 @@
+name: Build Unigram Portable
+
+on:
+  schedule:
+    # 01:15 UTC = 09:15 Asia/Shanghai
+    - cron: "15 1 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even when a release already exists for the current upstream commit
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: unigram-portable
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  check:
+    name: Check upstream
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      sha: ${{ steps.check.outputs.sha }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+      branch: ${{ steps.check.outputs.branch }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Compare upstream HEAD with existing release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+
+          upstream="https://github.com/TelegramMessenger/Unigram.git"
+          symref="$(git ls-remote --symref "$upstream" HEAD | awk '$1 == "ref:" { print $2; exit }')"
+          branch="${symref#refs/heads/}"
+          sha="$(git ls-remote "$upstream" "refs/heads/${branch}" | awk 'NR == 1 { print $1 }')"
+
+          if [[ -z "$branch" || -z "$sha" ]]; then
+            echo "Unable to resolve the upstream default branch or HEAD." >&2
+            exit 1
+          fi
+
+          short_sha="${sha:0:12}"
+          tag="portable-${short_sha}"
+
+          if [[ "$FORCE" == "true" ]]; then
+            changed=true
+          elif gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            changed=false
+          else
+            changed=true
+          fi
+
+          {
+            echo "changed=$changed"
+            echo "sha=$sha"
+            echo "short_sha=$short_sha"
+            echo "branch=$branch"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Upstream check"
+            echo "- Branch: \`$branch\`"
+            echo "- Commit: \`$sha\`"
+            echo "- Release tag: \`$tag\`"
+            echo "- Build required: \`$changed\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build portable x64
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 350
+    permissions: {}
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    env:
+      VCPKG_ROOT: C:\vcpkg
+      NUGET_PACKAGES: ${{ github.workspace }}\.nuget\packages
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+      DOTNET_NOLOGO: "1"
+      CL: /MP2
+    steps:
+      - name: Validate required secrets
+        shell: pwsh
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TELEGRAM_API_ID) -or
+              [string]::IsNullOrWhiteSpace($env:TELEGRAM_API_HASH)) {
+            throw 'Configure repository secrets TELEGRAM_API_ID and TELEGRAM_API_HASH before building.'
+          }
+
+      - name: Show runner disk space
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object {
+            [pscustomobject]@{
+              Drive = $_.Name
+              FreeGB = [math]::Round($_.Free / 1GB, 2)
+              UsedGB = [math]::Round($_.Used / 1GB, 2)
+            }
+          } | Format-Table -AutoSize
+
+      - name: Clone upstream at the detected commit
+        shell: pwsh
+        env:
+          UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+
+          git init upstream
+          if ($LASTEXITCODE -ne 0) { throw 'git init failed.' }
+
+          git -C upstream remote add origin https://github.com/TelegramMessenger/Unigram.git
+          git -C upstream fetch --depth 1 origin $env:UPSTREAM_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Fetching the upstream commit failed.' }
+
+          git -C upstream checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Checking out the upstream commit failed.' }
+
+          $actual = (git -C upstream rev-parse HEAD).Trim()
+          if ($actual -ne $env:UPSTREAM_SHA) {
+            throw "Upstream checkout mismatch: expected $env:UPSTREAM_SHA, got $actual."
+          }
+
+          git -C upstream submodule update --init --recursive --depth 1 --jobs 8
+          if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'Shallow submodule checkout failed; retrying with full submodule history.'
+            git -C upstream submodule update --init --recursive --jobs 8
+            if ($LASTEXITCODE -ne 0) { throw 'Submodule update failed.' }
+          }
+
+      - name: Resolve build version and cache keys
+        id: meta
+        shell: pwsh
+        run: |
+          $bootstrapPath = Join-Path $env:GITHUB_WORKSPACE 'upstream\Bootstrap.ps1'
+          $bootstrap = Get-Content -Raw $bootstrapPath
+          if ($bootstrap -notmatch '\$WinUICommit\s*=\s*"([0-9a-fA-F]{40})"') {
+            throw 'Could not locate the pinned WinUI commit in upstream Bootstrap.ps1.'
+          }
+          $winuiCommit = $Matches[1].ToLowerInvariant()
+
+          $tdlibSha = (git -C upstream rev-parse HEAD:Libraries/tdlib | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $tdlibSha -notmatch '^[0-9a-f]{40}$') {
+            throw 'Could not resolve the TDLib submodule commit.'
+          }
+
+          $now = [DateTime]::UtcNow
+          $revision = ([int]$env:GITHUB_RUN_NUMBER % 65534) + 1
+          $version = '{0}.{1}.{2}.{3}' -f $now.Year, $now.Month, $now.Day, $revision
+
+          {
+            "version=$version"
+            "winui_commit=$winuiCommit"
+            "tdlib_sha=$tdlibSha"
+          } >> $env:GITHUB_OUTPUT
+
+          Write-Host "Build version: $version"
+          Write-Host "Pinned WinUI commit: $winuiCommit"
+          Write-Host "TDLib submodule commit: $tdlibSha"
+
+      - name: Prepare vcpkg checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkg = $env:VCPKG_ROOT
+          if (-not (Test-Path (Join-Path $vcpkg '.git'))) {
+            throw "Expected a vcpkg checkout at $vcpkg."
+          }
+
+          $manifest = Get-Content -Raw (Join-Path $env:GITHUB_WORKSPACE 'upstream\vcpkg.json') | ConvertFrom-Json
+          $baseline = $manifest.'builtin-baseline'
+          if (-not $baseline) { throw 'vcpkg.json has no builtin-baseline.' }
+
+          git -C $vcpkg cat-file -e "$baseline^{commit}" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            git -C $vcpkg fetch --no-tags origin $baseline
+            if ($LASTEXITCODE -ne 0) {
+              git -C $vcpkg fetch --no-tags origin
+            }
+          }
+
+          git -C $vcpkg merge-base --is-ancestor $baseline HEAD 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            git -C $vcpkg checkout --detach $baseline
+            if ($LASTEXITCODE -ne 0) { throw "Could not check out vcpkg baseline $baseline." }
+
+            & (Join-Path $vcpkg 'bootstrap-vcpkg.bat') -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw 'bootstrap-vcpkg.bat failed.' }
+          } elseif (-not (Test-Path (Join-Path $vcpkg 'vcpkg.exe'))) {
+            & (Join-Path $vcpkg 'bootstrap-vcpkg.bat') -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw 'bootstrap-vcpkg.bat failed.' }
+          }
+
+      - name: Restore vcpkg installed tree
+        id: cache-vcpkg
+        uses: actions/cache/restore@v6
+        with:
+          path: upstream/vcpkg_installed
+          key: vcpkg-x64-windows-${{ hashFiles('upstream/vcpkg.json', 'upstream/Libraries/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-x64-windows-
+
+      - name: Restore TDLib output
+        id: cache-tdjson
+        uses: actions/cache/restore@v6
+        with:
+          path: upstream/Libraries/tdjson/x64-windows
+          key: tdjson-x64-windows-${{ steps.meta.outputs.tdlib_sha }}-${{ hashFiles('upstream/vcpkg.json', 'upstream/Libraries/vcpkg-ports/webrtc/**', 'upstream/Libraries/tdjson/build.ps1', 'upstream/Libraries/tdjson/tdjson.patch') }}
+
+      - name: Restore WinUI XAML output
+        id: cache-winui
+        uses: actions/cache/restore@v6
+        with:
+          path: upstream/Libraries/winui/x64
+          key: winui-x64-${{ steps.meta.outputs.winui_commit }}
+
+      - name: Write Telegram API constants
+        shell: pwsh
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_APP_CHANNEL: ${{ secrets.TELEGRAM_APP_CHANNEL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $apiId = 0
+          if (-not [int]::TryParse($env:TELEGRAM_API_ID, [ref]$apiId) -or $apiId -le 0) {
+            throw 'TELEGRAM_API_ID must be a positive 32-bit integer.'
+          }
+          if ($env:TELEGRAM_API_HASH -notmatch '^[A-Za-z0-9_-]{16,128}$') {
+            throw 'TELEGRAM_API_HASH contains unexpected characters.'
+          }
+
+          $channel = ''
+          if (-not [string]::IsNullOrWhiteSpace($env:TELEGRAM_APP_CHANNEL)) {
+            $channel = $env:TELEGRAM_APP_CHANNEL.Trim()
+            if ($channel -notmatch '^[A-Za-z0-9_]{1,64}$') {
+              throw 'TELEGRAM_APP_CHANNEL must be a Telegram username without @.'
+            }
+          }
+
+          $path = Join-Path $env:GITHUB_WORKSPACE 'upstream\Telegram\Constants.Secret.cs'
+          $content = @"
+          namespace Telegram
+          {
+              public static partial class Constants
+              {
+                  static Constants()
+                  {
+                      ApiId = $apiId;
+                      ApiHash = "$($env:TELEGRAM_API_HASH)";
+                      AppChannel = "$channel";
+                      UnpackagedUpdatesChatId = 0;
+                  }
+              }
+          }
+          "@
+          [System.IO.File]::WriteAllText($path, $content + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Bootstrap TDLib and WinUI XAML
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          $winuiRoot = Join-Path $env:GITHUB_WORKSPACE 'winui-src'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Bootstrap.ps1 `
+            -Arch x64 `
+            -Target windows `
+            -WinUIRoot $winuiRoot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $required = @(
+            'Libraries\tdjson\x64-windows\tdjson.dll',
+            'Libraries\winui\x64\Microsoft.ui.xaml.dll'
+          )
+          foreach ($item in $required) {
+            if (-not (Test-Path $item)) { throw "Bootstrap did not produce $item." }
+          }
+
+      - name: Save vcpkg cache
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: upstream/vcpkg_installed
+          key: vcpkg-x64-windows-${{ hashFiles('upstream/vcpkg.json', 'upstream/Libraries/vcpkg-ports/**') }}
+
+      - name: Save TDLib cache
+        if: steps.cache-tdjson.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: upstream/Libraries/tdjson/x64-windows
+          key: tdjson-x64-windows-${{ steps.meta.outputs.tdlib_sha }}-${{ hashFiles('upstream/vcpkg.json', 'upstream/Libraries/vcpkg-ports/webrtc/**', 'upstream/Libraries/tdjson/build.ps1', 'upstream/Libraries/tdjson/tdjson.patch') }}
+
+      - name: Save WinUI XAML cache
+        if: steps.cache-winui.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: upstream/Libraries/winui/x64
+          key: winui-x64-${{ steps.meta.outputs.winui_commit }}
+
+      - name: Remove intermediate build trees
+        shell: pwsh
+        run: |
+          $paths = @(
+            (Join-Path $env:GITHUB_WORKSPACE 'winui-src'),
+            (Join-Path $env:GITHUB_WORKSPACE 'upstream\Libraries\tdjson\build-native'),
+            (Join-Path $env:GITHUB_WORKSPACE 'upstream\Libraries\tdjson\build-x64-windows')
+          )
+          foreach ($path in $paths) {
+            if (Test-Path $path) {
+              Remove-Item -Recurse -Force $path
+              Write-Host "Removed $path"
+            }
+          }
+
+      - name: Build unpackaged WinUI app
+        shell: pwsh
+        working-directory: upstream
+        env:
+          BUILD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build.WinUI.ps1 `
+            -Platform x64 `
+            -Configuration Release `
+            -Unpackaged `
+            -Version $env:BUILD_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package portable ZIP
+        shell: pwsh
+        env:
+          UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+          UPSTREAM_BRANCH: ${{ needs.check.outputs.branch }}
+          BUILD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publish = Join-Path $env:GITHUB_WORKSPACE 'upstream\Telegram\bin\winui-unpackaged\x64\Release\publish'
+          $exe = Join-Path $publish 'Telegram.exe'
+          if (-not (Test-Path $exe)) { throw "Portable executable not found at $exe." }
+
+          Get-ChildItem -Path $publish -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+
+          $notice = @"
+          Unigram Portable (x64)
+          Upstream: https://github.com/TelegramMessenger/Unigram
+          Branch: $env:UPSTREAM_BRANCH
+          Commit: $env:UPSTREAM_SHA
+          Build version: $env:BUILD_VERSION
+          Source for this build: https://github.com/TelegramMessenger/Unigram/tree/$env:UPSTREAM_SHA
+          License: GPL-3.0
+
+          Run Telegram.exe directly. User data is stored in %LOCALAPPDATA%\TelegramFZ-LLC.Windows.
+          "@
+          [System.IO.File]::WriteAllText(
+            (Join-Path $publish 'PORTABLE-README.txt'),
+            ($notice + [Environment]::NewLine),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $zip = Join-Path $dist 'Unigram-Portable-x64.zip'
+          if (Test-Path $zip) { Remove-Item -Force $zip }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $publish,
+            $zip,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            if (-not ($archive.Entries | Where-Object FullName -eq 'Telegram.exe')) {
+              throw 'Packaged ZIP does not contain Telegram.exe at its root.'
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Unigram-Portable-x64.zip" | Set-Content -Encoding ascii (Join-Path $dist 'Unigram-Portable-x64.zip.sha256')
+
+          Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload build logs on failure
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-logs
+          path: |
+            winui-src/bootstrap-*.log
+            upstream/Telegram/bin/winui-unpackaged/**/*.log
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: unigram-portable-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 2
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - check
+      - build
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download portable artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: unigram-portable-x64
+          path: dist
+
+      - name: Create or update release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          SHORT_SHA: ${{ needs.check.outputs.short_sha }}
+          UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+          UPSTREAM_BRANCH: ${{ needs.check.outputs.branch }}
+          BUILD_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          title="Unigram Portable x64 (${SHORT_SHA})"
+          cat > release-notes.md <<EOF
+          Automated **Unigram Portable (x64)** build from the latest upstream source.
+
+          - Upstream: TelegramMessenger/Unigram (\`${UPSTREAM_BRANCH}\`)
+          - Commit: [${UPSTREAM_SHA}](https://github.com/TelegramMessenger/Unigram/commit/${UPSTREAM_SHA})
+          - Build version: \`${BUILD_VERSION}\`
+          - Runtime: self-contained, unpackaged WinUI 3; extract and run \`Telegram.exe\`
+          - User data: \`%LOCALAPPDATA%\TelegramFZ-LLC.Windows\`
+
+          The upstream project is licensed under GPL-3.0. The exact corresponding source is the upstream commit linked above.
+          EOF
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$title" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              --notes-file release-notes.md \
+              --latest
+          fi

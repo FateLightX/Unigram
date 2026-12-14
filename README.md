@@ -1,0 +1,55 @@
+# Unigram Portable
+
+这个仓库不保存 Unigram 源码，只保存自动化工作流。工作流每天检查
+[TelegramMessenger/Unigram](https://github.com/TelegramMessenger/Unigram) 的默认分支，在上游出现新提交时构建
+WinUI 3 免安装、自包含的 x64 版本，并发布到 GitHub Releases。
+
+## 触发方式
+
+- 定时任务：每天 `09:15`（Asia/Shanghai，`01:15 UTC`）。
+- 手动触发：Actions 页面运行 `Build Unigram Portable`，可选择 `force` 重新构建当前提交并覆盖已有 Release。
+
+工作流使用上游提交的 12 位短 SHA 作为发布 Tag：`portable-<short-sha>`。如果该 Tag 对应的 Release
+已经存在，则跳过构建。
+
+## 必需的 Secrets
+
+在仓库 `Settings -> Secrets and variables -> Actions` 中添加：
+
+| Secret | 是否必需 | 说明 |
+| --- | --- | --- |
+| `TELEGRAM_API_ID` | 是 | 在 <https://my.telegram.org/apps> 注册应用获得的数字 API ID |
+| `TELEGRAM_API_HASH` | 是 | 对应应用的 API Hash |
+| `TELEGRAM_APP_CHANNEL` | 否 | 可选的 Telegram 频道用户名，不带 `@` |
+
+未配置 `TELEGRAM_API_ID` 和 `TELEGRAM_API_HASH` 时，工作流会在开始编译前明确失败。它们只用于写入构建目录中的
+`Telegram/Constants.Secret.cs`，不会保存到本仓库。
+
+## 工作流程
+
+1. `check` 任务通过 `git ls-remote` 获取上游默认分支最新提交，并检查本仓库是否已有 `portable-<short-sha>` Release。
+2. `build` 任务只在有新提交时运行，使用 GitHub 托管的 `windows-2025` Runner 拉取该精确提交及子模块。
+3. 构建前恢复 `vcpkg`、TDLib 和定制 WinUI XAML 缓存；构建完成后立即保存缓存，减少后续运行时间。
+4. 通过上游脚本构建未打包的 WinUI 3 版本：
+   - `Bootstrap.ps1 -Arch x64 -Target windows`
+   - `Build.WinUI.ps1 -Platform x64 -Configuration Release -Unpackaged`
+5. 将可运行目录打包为 `Unigram-Portable-x64.zip`，同时生成 `.sha256` 校验文件。
+6. `release` 任务使用独立的 `contents: write` 权限创建或更新 GitHub Release；执行上游构建代码的 `build`
+   任务没有任何仓库写权限。
+
+## 产物说明
+
+- 文件名：`Unigram-Portable-x64.zip`
+- 解压后直接运行根目录的 `Telegram.exe`
+- 自带 Windows App SDK 和 VC++ Runtime，不需要安装 MSIX
+- 这是文件夹形式，不是单文件 EXE
+- 用户数据仍保存在 `%LOCALAPPDATA%\TelegramFZ-LLC.Windows`，不会跟随程序目录移动
+- 目前只构建 x64；上游文档和 Runner 都只将 x64 作为当前验证路径
+
+## 构建时间与缓存
+
+首次构建需要从源码编译定制 `Microsoft.ui.xaml.dll`、TDLib 和应用本体，耗时可能很长；标准
+GitHub-hosted Windows Runner 的单任务上限为 6 小时，本工作流设置为 350 分钟。定制 WinUI、TDLib 和 vcpkg
+产物在 `Bootstrap.ps1` 成功后就保存缓存，即使后续应用编译失败，重跑也不需要从零重编这些依赖。
+
+该仓库的 Release 产物来自上游源码，遵循上游的 GPL-3.0 许可证；每个 Release 的说明中都附带对应上游提交的源码链接。
