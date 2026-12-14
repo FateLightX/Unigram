@@ -91,7 +91,6 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
     env:
       VCPKG_ROOT: C:\vcpkg
-      NUGET_PACKAGES: ${{ github.workspace }}\.nuget\packages
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
       DOTNET_NOLOGO: "1"
       CL: /MP2
