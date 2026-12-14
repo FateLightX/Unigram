@@ -25,6 +25,8 @@ WinUI 3 免安装、自包含的 x64 版本，并发布到 GitHub Releases。
 未配置 `TELEGRAM_API_ID` 和 `TELEGRAM_API_HASH` 时，工作流会在开始编译前明确失败。它们只用于写入构建目录中的
 `Telegram/Constants.Secret.cs`，不会保存到本仓库。
 
+配置完成后，可以在 Actions 页面手动运行一次 `Build Unigram Portable` 生成首个 Release；后续由每日定时任务检查上游更新。
+
 ## 工作流程
 
 1. `check` 任务通过 `git ls-remote` 获取上游默认分支最新提交，并检查本仓库是否已有 `portable-<short-sha>` Release。
