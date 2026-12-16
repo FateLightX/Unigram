@@ -93,7 +93,7 @@ jobs:
       VCPKG_ROOT: C:\vcpkg
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
       DOTNET_NOLOGO: "1"
-      CL: /MP2
+      CL: /MP4
     steps:
       - name: Validate required secrets
         shell: pwsh
@@ -256,6 +256,15 @@ jobs:
           restore-keys: |
             winui-x64-
 
+      - name: Restore NuGet package cache
+        id: cache-nuget
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ hashFiles('upstream/**/*.csproj', 'upstream/**/*.vcxproj', 'upstream/**/packages.config', 'upstream/Directory.Build.props', 'upstream/Directory.Build.targets', 'upstream/nuget.config', 'upstream/vcpkg.json') }}
+          restore-keys: |
+            nuget-
+
       - name: Write Telegram API constants
         shell: pwsh
         env:
@@ -375,6 +384,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           & "$env:GITHUB_WORKSPACE\builder\scripts\apply-portable-data.ps1" -SourceRoot "$env:GITHUB_WORKSPACE\upstream" -VerifyOnly
+
+      - name: Save NuGet package cache
+        if: steps.cache-nuget.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ hashFiles('upstream/**/*.csproj', 'upstream/**/*.vcxproj', 'upstream/**/packages.config', 'upstream/Directory.Build.props', 'upstream/Directory.Build.targets', 'upstream/nuget.config', 'upstream/vcpkg.json') }}
 
       - name: Package portable ZIP
         shell: pwsh
