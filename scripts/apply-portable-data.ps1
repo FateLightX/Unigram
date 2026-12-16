@@ -45,12 +45,10 @@ function Assert-NotContains {
     }
 }
 
-$managedOld = @'
-            var path = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                RootName,
-                name);
-'@
+$managedPattern = [System.Text.RegularExpressions.Regex]::new(
+    'var\s+path\s*=\s*Path\.Combine\(\s*Environment\.GetFolderPath\(Environment\.SpecialFolder\.LocalApplicationData\),\s*RootName,\s*name\s*\);',
+    [System.Text.RegularExpressions.RegexOptions]::Singleline
+)
 
 $managedNew = @'
 #if DEBUG
@@ -60,29 +58,10 @@ $managedNew = @'
 #endif
 '@
 
-$nativeOld = @'
-            inline hstring ContainerFolder(std::wstring_view name)
-            {
-                wchar_t* local;
-                check_hresult(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local));
-
-                std::wstring path(local);
-                CoTaskMemFree(local);
-
-                // A debug build's own profile: see AppPaths.RootName.
-#ifdef _DEBUG
-                path.append(L"\\TelegramFZ-LLC.Windows.Debug\\").append(name);
-#else
-                path.append(L"\\TelegramFZ-LLC.Windows\\").append(name);
-#endif
-
-                // The managed half creates these on the way up and gets there first, but this
-                // must not depend on the order the two halves happen to start in.
-                SHCreateDirectoryEx(nullptr, path.c_str(), nullptr);
-
-                return hstring(path);
-            }
-'@
+$nativePattern = [System.Text.RegularExpressions.Regex]::new(
+    'inline\s+hstring\s+ContainerFolder\(std::wstring_view\s+name\)\s*\{.*?return\s+hstring\(path\);\s*\}',
+    [System.Text.RegularExpressions.RegexOptions]::Singleline
+)
 
 $nativeNew = @'
             inline hstring ContainerFolder(std::wstring_view name)
@@ -107,16 +86,16 @@ $managed = Read-NormalizedText $managedPath
 $native = Read-NormalizedText $nativePath
 
 if (-not $VerifyOnly) {
-    if (-not $managed.Contains($managedOld, [System.StringComparison]::Ordinal)) {
+    if ($managedPattern.Matches($managed).Count -ne 1) {
         throw 'Portable data patch no longer applies to Telegram/Common/AppPaths.cs. Inspect EnsureFolder and update scripts/apply-portable-data.ps1.'
     }
 
-    if (-not $native.Contains($nativeOld, [System.StringComparison]::Ordinal)) {
+    if ($nativePattern.Matches($native).Count -ne 1) {
         throw 'Portable data patch no longer applies to Telegram.Native/AppModelPaths.h. Inspect ContainerFolder and update scripts/apply-portable-data.ps1.'
     }
 
-    $managed = $managed.Replace($managedOld, $managedNew, [System.StringComparison]::Ordinal)
-    $native = $native.Replace($nativeOld, $nativeNew, [System.StringComparison]::Ordinal)
+    $managed = $managedPattern.Replace($managed, $managedNew, 1)
+    $native = $nativePattern.Replace($native, $nativeNew, 1)
 
     Write-NormalizedText $managedPath $managed
     Write-NormalizedText $nativePath $native
