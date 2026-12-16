@@ -93,7 +93,7 @@ jobs:
       VCPKG_ROOT: C:\vcpkg
       DOTNET_CLI_TELEMETRY_OPTOUT: "1"
       DOTNET_NOLOGO: "1"
-      CL: /MP4
+      CL: /MP2
     steps:
       - name: Validate required secrets
         shell: pwsh
