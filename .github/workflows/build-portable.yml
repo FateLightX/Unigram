@@ -51,13 +51,14 @@ jobs:
           fi
 
           short_sha="${sha:0:12}"
-          tag="portable-local-${short_sha}"
+          tag="portable-auto-${short_sha}"
 
           release_assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
           if [[ "$FORCE" == "true" ]]; then
             changed=true
           elif grep -qx 'Unigram-Portable-x64.zip' <<<"$release_assets" &&
-               grep -qx 'Unigram-Portable-x64.zip.sha256' <<<"$release_assets"; then
+               grep -qx 'Unigram-Portable-x64.zip.sha256' <<<"$release_assets" &&
+               grep -qx 'version.json' <<<"$release_assets"; then
             changed=false
           else
             changed=true
@@ -112,6 +113,14 @@ jobs:
           path: builder
           persist-credentials: false
           show-progress: false
+
+      - name: Build portable launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:GITHUB_WORKSPACE\builder\scripts\build-launcher.ps1" `
+            -Source "$env:GITHUB_WORKSPACE\builder\launcher\UnigramLauncher.cpp" `
+            -Output "$env:GITHUB_WORKSPACE\launcher-bin\Telegram.exe"
 
       - name: Show runner disk space
         shell: pwsh
@@ -399,13 +408,40 @@ jobs:
           UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
           UPSTREAM_BRANCH: ${{ needs.check.outputs.branch }}
           BUILD_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_TAG: ${{ needs.check.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           $publish = Join-Path $env:GITHUB_WORKSPACE 'upstream\Telegram\bin\winui-unpackaged\x64\Release\publish'
-          $exe = Join-Path $publish 'Telegram.exe'
-          if (-not (Test-Path $exe)) { throw "Portable executable not found at $exe." }
+          $launcher = Join-Path $env:GITHUB_WORKSPACE 'launcher-bin\Telegram.exe'
+          $updater = Join-Path $env:GITHUB_WORKSPACE 'builder\updater\update.ps1'
+
+          foreach ($path in @((Join-Path $publish 'Telegram.exe'), $launcher, $updater)) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "Required portable input not found at $path." }
+          }
 
           Get-ChildItem -Path $publish -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+
+          $portableRoot = Join-Path $env:GITHUB_WORKSPACE 'portable-root'
+          if (Test-Path -LiteralPath $portableRoot) { Remove-Item -LiteralPath $portableRoot -Recurse -Force }
+          $portableApp = Join-Path $portableRoot 'app'
+          New-Item -ItemType Directory -Force -Path $portableApp | Out-Null
+
+          Copy-Item -LiteralPath $launcher -Destination (Join-Path $portableRoot 'Telegram.exe')
+          Get-ChildItem -LiteralPath $publish -Force | Copy-Item -Destination $portableApp -Recurse -Force
+          Copy-Item -LiteralPath $updater -Destination (Join-Path $portableApp 'update.ps1')
+
+          $versionInfo = [ordered]@{
+            version = $env:BUILD_VERSION
+            tag     = $env:RELEASE_TAG
+            commit  = $env:UPSTREAM_SHA
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $versionJson = $versionInfo | ConvertTo-Json -Depth 3
+          [System.IO.File]::WriteAllText(
+            (Join-Path $portableApp 'version.json'),
+            ($versionJson + [Environment]::NewLine),
+            $utf8NoBom
+          )
 
           $notice = @"
           Unigram Portable (x64)
@@ -416,7 +452,9 @@ jobs:
           Source for this build: https://github.com/TelegramMessenger/Unigram/tree/$env:UPSTREAM_SHA
           License: GPL-3.0
 
-          Run Telegram.exe from a writable folder. User data is stored beside the executable:
+          Run Telegram.exe from a writable folder. It checks GitHub Releases for updates before
+          starting the app in app\Telegram.exe. Downloaded updates are SHA256 verified and replace
+          only the app folder. User data is preserved beside the launcher:
             Data\LocalState
             Data\LocalCache
             Data\TempState
@@ -424,9 +462,9 @@ jobs:
           Preferences remain in HKCU\Software\Classes\Local Settings\Software\TelegramFZ-LLC\Windows.
           "@
           [System.IO.File]::WriteAllText(
-            (Join-Path $publish 'PORTABLE-README.txt'),
+            (Join-Path $portableRoot 'PORTABLE-README.txt'),
             ($notice + [Environment]::NewLine),
-            [System.Text.UTF8Encoding]::new($false)
+            $utf8NoBom
           )
 
           $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
@@ -436,7 +474,7 @@ jobs:
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            $publish,
+            $portableRoot,
             $zip,
             [System.IO.Compression.CompressionLevel]::Optimal,
             $false
@@ -444,8 +482,9 @@ jobs:
 
           $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
           try {
-            if (-not ($archive.Entries | Where-Object FullName -eq 'Telegram.exe')) {
-              throw 'Packaged ZIP does not contain Telegram.exe at its root.'
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            foreach ($entry in @('Telegram.exe', 'app/Telegram.exe', 'app/update.ps1', 'app/version.json', 'PORTABLE-README.txt')) {
+              if ($entries -notcontains $entry) { throw "Packaged ZIP is missing $entry." }
             }
           } finally {
             $archive.Dispose()
@@ -453,6 +492,25 @@ jobs:
 
           $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  Unigram-Portable-x64.zip" | Set-Content -Encoding ascii (Join-Path $dist 'Unigram-Portable-x64.zip.sha256')
+
+          $releaseInfo = [ordered]@{
+            version = $env:BUILD_VERSION
+            tag     = $env:RELEASE_TAG
+            commit  = $env:UPSTREAM_SHA
+            asset   = 'Unigram-Portable-x64.zip'
+            sha256  = $hash
+          }
+          [System.IO.File]::WriteAllText(
+            (Join-Path $dist 'version.json'),
+            (($releaseInfo | ConvertTo-Json -Depth 3) + [Environment]::NewLine),
+            $utf8NoBom
+          )
+
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $portableApp 'update.ps1') `
+            -Root $portableRoot `
+            -CheckOnly `
+            -Offline
+          if ($LASTEXITCODE -ne 0) { throw 'Portable updater failed its offline validation.' }
 
           Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
 
@@ -504,15 +562,18 @@ jobs:
         run: |
           set -euo pipefail
 
-          title="Unigram Portable x64 (${SHORT_SHA})"
+          title="Unigram Portable Auto x64 (${SHORT_SHA})"
           cat > release-notes.md <<EOF
-          Automated **Unigram Portable (x64)** build from the latest upstream source.
+          Automated **Unigram Portable Auto (x64)** build from the latest upstream source.
 
           - Upstream: TelegramMessenger/Unigram (\`${UPSTREAM_BRANCH}\`)
           - Commit: [${UPSTREAM_SHA}](https://github.com/TelegramMessenger/Unigram/commit/${UPSTREAM_SHA})
           - Build version: \`${BUILD_VERSION}\`
-          - Runtime: self-contained, unpackaged WinUI 3; extract and run \`Telegram.exe\`
-          - Data: \`Data\LocalState\`, \`Data\LocalCache\` and \`Data\TempState\` beside \`Telegram.exe\`
+          - Runtime: self-contained, unpackaged WinUI 3
+          - Start: extract and run the root \`Telegram.exe\`
+          - Layout: root launcher \`Telegram.exe\`, app payload in \`app\\\`, preserved data in \`Data\\\`
+          - Auto-update: checks \`${TAG}\`-style \`portable-auto-*\` releases at most every 6 hours, verifies SHA256, and replaces only \`app\\\`
+          - Data: \`Data\LocalState\`, \`Data\LocalCache\` and \`Data\TempState\` remain beside the launcher
           - Run from a writable folder; preferences remain under \`HKCU\Software\Classes\Local Settings\Software\TelegramFZ-LLC\Windows\`
 
           The upstream project is licensed under GPL-3.0. The exact corresponding source is the upstream commit linked above.

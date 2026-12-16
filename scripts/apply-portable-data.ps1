@@ -51,10 +51,11 @@ $managedPattern = [System.Text.RegularExpressions.Regex]::new(
 )
 
 $managedNew = @'
+            var root = Path.GetDirectoryName(InstalledPath.TrimEnd(Path.DirectorySeparatorChar)) ?? InstalledPath;
 #if DEBUG
-            var path = Path.Combine(InstalledPath, "Data.Debug", name);
+            var path = Path.Combine(root, "Data.Debug", name);
 #else
-            var path = Path.Combine(InstalledPath, "Data", name);
+            var path = Path.Combine(root, "Data", name);
 #endif
 '@
 
@@ -67,6 +68,11 @@ $nativeNew = @'
             inline hstring ContainerFolder(std::wstring_view name)
             {
                 std::wstring path(ModuleFolder().c_str());
+                auto separator = path.find_last_of(L"\\/");
+                if (separator != std::wstring::npos)
+                {
+                    path.resize(separator);
+                }
 
 #ifdef _DEBUG
                 path.append(L"\\Data.Debug\\").append(name);
@@ -103,14 +109,17 @@ if (-not $VerifyOnly) {
 
 # These assertions are the per-build guard requested for upstream changes. They fail the build
 # rather than silently publishing a portable package that writes back into LocalAppData.
-Assert-Contains $managed 'Path.Combine(InstalledPath, "Data.Debug", name);' 'Managed debug data root was not moved beside the executable.'
-Assert-Contains $managed 'Path.Combine(InstalledPath, "Data", name);' 'Managed release data root was not moved beside the executable.'
+Assert-Contains $managed 'Path.GetDirectoryName(InstalledPath.TrimEnd(Path.DirectorySeparatorChar))' 'Managed root directory is not resolved from the app directory.'
+Assert-Contains $managed 'Path.Combine(root, "Data.Debug", name);' 'Managed debug data root was not moved to the portable root.'
+Assert-Contains $managed 'Path.Combine(root, "Data", name);' 'Managed release data root was not moved to the portable root.'
 Assert-Contains $managed 'EnsureFolder("LocalState")' 'Managed LocalState root is missing or was renamed upstream.'
 Assert-Contains $managed 'EnsureFolder("LocalCache")' 'Managed LocalCache root is missing or was renamed upstream.'
 Assert-Contains $managed 'EnsureFolder("TempState")' 'Managed TempState root is missing or was renamed upstream.'
 Assert-NotContains $managed 'Environment.SpecialFolder.LocalApplicationData' 'Managed code still resolves data through LocalApplicationData.'
 
 Assert-Contains $native 'std::wstring path(ModuleFolder().c_str());' 'Native data root is not anchored to the executable folder.'
+Assert-Contains $native 'path.find_last_of(L"\\/")' 'Native portable root is not resolved from the app directory.'
+Assert-Contains $native 'path.resize(separator)' 'Native portable root does not trim the app directory component.'
 Assert-Contains $native 'path.append(L"\\Data.Debug\\").append(name);' 'Native debug data root was not moved beside the executable.'
 Assert-Contains $native 'path.append(L"\\Data\\").append(name);' 'Native release data root was not moved beside the executable.'
 Assert-Contains $native 'details::ContainerFolder(L"LocalState")' 'Native LocalState root is missing or was renamed upstream.'
@@ -118,4 +127,4 @@ Assert-Contains $native 'details::ContainerFolder(L"TempState")' 'Native TempSta
 Assert-NotContains $native 'FOLDERID_LocalAppData' 'Native code still resolves data through LocalAppData.'
 Assert-NotContains $native 'TelegramFZ-LLC.Windows' 'Native code still contains the old LocalAppData folder name.'
 
-Write-Host 'Portable data patch verified: LocalState, LocalCache and TempState resolve beside Telegram.exe under Data.'
+Write-Host 'Portable data patch verified: LocalState, LocalCache and TempState resolve under the portable root Data directory.'
