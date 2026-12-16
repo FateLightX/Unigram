@@ -9,7 +9,7 @@ WinUI 3 免安装、自包含的 x64 版本，并发布到 GitHub Releases。
 - 定时任务：每天 `09:15`（Asia/Shanghai，`01:15 UTC`）。
 - 手动触发：Actions 页面运行 `Build Unigram Portable`，可选择 `force` 重新构建当前提交并覆盖已有 Release。
 
-工作流使用上游提交的 12 位短 SHA 作为发布 Tag：`portable-<short-sha>`。如果该 Tag 对应的 Release
+工作流使用上游提交的 12 位短 SHA 作为发布 Tag：`portable-local-<short-sha>`。如果该 Tag 对应的 Release
 已经存在，则跳过构建。
 
 ## 必需的 Secrets
@@ -29,10 +29,11 @@ WinUI 3 免安装、自包含的 x64 版本，并发布到 GitHub Releases。
 
 ## 工作流程
 
-1. `check` 任务通过 `git ls-remote` 获取上游默认分支最新提交，并检查本仓库是否已有 `portable-<short-sha>` Release。
+1. `check` 任务通过 `git ls-remote` 获取上游默认分支最新提交，并检查本仓库是否已有 `portable-local-<short-sha>` Release。
 2. `build` 任务只在有新提交时运行，使用 GitHub 托管的 `windows-2025` Runner 拉取该精确提交及子模块。
 3. 构建前恢复 `vcpkg`、TDLib 和定制 WinUI XAML 缓存；构建完成后立即保存缓存，减少后续运行时间。
 4. 通过上游脚本构建未打包的 WinUI 3 版本：
+   - 在构建前修改托管层和原生层的数据根目录，并执行严格校验；上游文件结构变化时直接失败
    - `Bootstrap.ps1 -Arch x64 -Target windows`
    - `Build.WinUI.ps1 -Platform x64 -Configuration Release -Unpackaged`
 5. 将可运行目录打包为 `Unigram-Portable-x64.zip`，同时生成 `.sha256` 校验文件。
@@ -45,7 +46,9 @@ WinUI 3 免安装、自包含的 x64 版本，并发布到 GitHub Releases。
 - 解压后直接运行根目录的 `Telegram.exe`
 - 自带 Windows App SDK 和 VC++ Runtime，不需要安装 MSIX
 - 这是文件夹形式，不是单文件 EXE
-- 用户数据仍保存在 `%LOCALAPPDATA%\TelegramFZ-LLC.Windows`，不会跟随程序目录移动
+- 数据保存在 `Telegram.exe` 同级的 `Data\LocalState`、`Data\LocalCache` 和 `Data\TempState`
+- 必须从有写权限的目录运行；应用偏好仍保存在用户注册表
+- 每次编译前和编译后都会核查本地数据路径补丁，补丁失效时构建直接失败
 - 目前只构建 x64；上游文档和 Runner 都只将 x64 作为当前验证路径
 
 ## 构建时间与缓存
