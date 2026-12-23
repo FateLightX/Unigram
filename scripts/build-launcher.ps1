@@ -52,7 +52,7 @@ Copy-Item -LiteralPath $iconPath -Destination $localIcon -Force
 
 $resourcePath = Join-Path $buildDirectory 'launcher.rc'
 $resourceSource = @"
-1 ICON "$localIcon"
+1 ICON "Telegram.ico"
 
 1 VERSIONINFO
 FILEVERSION $versionComma
