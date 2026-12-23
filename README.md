@@ -9,8 +9,9 @@ WinUI 3 免安装、自包含的 x64 版本，并发布到 GitHub Releases。
 - 定时任务：每天 `09:15`（Asia/Shanghai，`01:15 UTC`）。
 - 手动触发：Actions 页面运行 `Build Unigram Portable`，可选择 `force` 重新构建当前提交并覆盖已有 Release。
 
-工作流使用上游提交的 12 位短 SHA 作为发布 Tag：`portable-auto-<short-sha>`。如果该 Tag 对应的 Release
-已经存在，则跳过构建。
+工作流以 `Telegram.Msix/Package.appxmanifest` 的上游版本号（四段式）作为版本，发布 Tag 为
+`portable-auto-<upstream-version>`。如果该 Tag 对应的 Release 已经存在，则跳过构建；
+同一上游版本有更新提交时使用 `force=true` 重新构建并覆盖该版本 Release。
 
 ## 必需的 Secrets
 
@@ -29,7 +30,7 @@ WinUI 3 免安装、自包含的 x64 版本，并发布到 GitHub Releases。
 
 ## 工作流程
 
-1. `check` 任务通过 `git ls-remote` 获取上游默认分支最新提交，并检查本仓库是否已有 `portable-auto-<short-sha>` Release。
+1. `check` 任务读取上游最新提交的 `Telegram.Msix/Package.appxmanifest` 版本号，并检查本仓库是否已有 `portable-auto-<upstream-version>` Release。
 2. `build` 任务只在有新提交时运行，使用 GitHub 托管的 `windows-2025` Runner 拉取该精确提交及子模块。
 3. 构建前恢复 `vcpkg`、TDLib、定制 WinUI XAML 和 NuGet 缓存；构建完成后立即保存缓存，减少后续运行时间。
 4. 编译本地启动器 `Telegram.exe`，并通过上游脚本构建未打包的 WinUI 3 版本：

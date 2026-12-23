@@ -29,6 +29,7 @@ jobs:
       sha: ${{ steps.check.outputs.sha }}
       short_sha: ${{ steps.check.outputs.short_sha }}
       branch: ${{ steps.check.outputs.branch }}
+      version: ${{ steps.check.outputs.version }}
       tag: ${{ steps.check.outputs.tag }}
     steps:
       - name: Compare upstream HEAD with existing release
@@ -51,7 +52,18 @@ jobs:
           fi
 
           short_sha="${sha:0:12}"
-          tag="portable-auto-${short_sha}"
+          manifest="$(curl -fsSL --retry 3 --retry-delay 2 "https://raw.githubusercontent.com/TelegramMessenger/Unigram/${sha}/Telegram.Msix/Package.appxmanifest")"
+          raw_version="$(sed -n 's/.*<Identity[^>]*Version="\([^"]*\)".*/\1/p' <<<"$manifest" | head -1)"
+          if [[ ! "$raw_version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "Upstream package version '$raw_version' is not numeric." >&2
+            exit 1
+          fi
+
+          IFS='.' read -ra parts <<<"$raw_version"
+          while (( ${#parts[@]} < 4 )); do parts+=(0); done
+          version="${parts[0]}.${parts[1]}.${parts[2]}.${parts[3]}"
+
+          tag="portable-auto-${version}"
 
           release_assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)"
           if [[ "$FORCE" == "true" ]]; then
@@ -69,6 +81,7 @@ jobs:
             echo "sha=$sha"
             echo "short_sha=$short_sha"
             echo "branch=$branch"
+            echo "version=$version"
             echo "tag=$tag"
           } >> "$GITHUB_OUTPUT"
 
@@ -76,6 +89,7 @@ jobs:
             echo "### Upstream check"
             echo "- Branch: \`$branch\`"
             echo "- Commit: \`$sha\`"
+            echo "- Upstream version: \`$version\`"
             echo "- Release tag: \`$tag\`"
             echo "- Build required: \`$changed\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -96,6 +110,13 @@ jobs:
       DOTNET_NOLOGO: "1"
       CL: /MP2
     steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v7
+        with:
+          path: builder
+          persist-credentials: false
+          show-progress: false
+
       - name: Validate required secrets
         shell: pwsh
         env:
@@ -106,21 +127,6 @@ jobs:
               [string]::IsNullOrWhiteSpace($env:TELEGRAM_API_HASH)) {
             throw 'Configure repository secrets TELEGRAM_API_ID and TELEGRAM_API_HASH before building.'
           }
-
-      - name: Checkout build scripts
-        uses: actions/checkout@v7
-        with:
-          path: builder
-          persist-credentials: false
-          show-progress: false
-
-      - name: Build portable launcher
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & "$env:GITHUB_WORKSPACE\builder\scripts\build-launcher.ps1" `
-            -Source "$env:GITHUB_WORKSPACE\builder\launcher\UnigramLauncher.cpp" `
-            -Output "$env:GITHUB_WORKSPACE\launcher-bin\Telegram.exe"
 
       - name: Show runner disk space
         shell: pwsh
@@ -165,6 +171,48 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Submodule update failed.' }
           }
 
+      - name: Resolve upstream version
+        id: version
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:GITHUB_WORKSPACE 'upstream\Telegram.Msix\Package.appxmanifest'
+          if (-not (Test-Path -LiteralPath $path)) {
+            throw "Upstream version manifest was not found at $path."
+          }
+
+          $raw = [System.IO.File]::ReadAllText($path)
+          $match = [System.Text.RegularExpressions.Regex]::Match(
+            $raw,
+            '<Identity\b[^>]*\bVersion="([^"]+)"')
+          if (-not $match.Success) {
+            throw 'Could not read Version from Telegram.Msix/Package.appxmanifest.'
+          }
+
+          $version = $match.Groups[1].Value
+          if ($version -notmatch '^\d+(\.\d+){1,3}$') {
+            throw "Upstream package version '$version' is not numeric."
+          }
+
+          $parts = @($version.Split('.') | ForEach-Object { [int]$_ })
+          while ($parts.Count -lt 4) { $parts += 0 }
+          $version = ($parts[0..3] -join '.')
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Upstream package version: $version"
+
+      - name: Build portable launcher
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $upstreamIcon = Join-Path $env:GITHUB_WORKSPACE 'upstream\Telegram.Installer\Telegram.ico'
+          & "$env:GITHUB_WORKSPACE\builder\scripts\build-launcher.ps1" `
+            -Source "$env:GITHUB_WORKSPACE\builder\launcher\UnigramLauncher.cpp" `
+            -Output "$env:GITHUB_WORKSPACE\launcher-bin\Telegram.exe" `
+            -Icon $upstreamIcon `
+            -Version $env:BUILD_VERSION
+
       - name: Apply and verify portable data patch
         shell: pwsh
         run: |
@@ -174,6 +222,8 @@ jobs:
       - name: Resolve build version and cache keys
         id: meta
         shell: pwsh
+        env:
+          UPSTREAM_VERSION: ${{ needs.check.outputs.version }}
         run: |
           $bootstrapPath = Join-Path $env:GITHUB_WORKSPACE 'upstream\Bootstrap.ps1'
           $bootstrap = Get-Content -Raw $bootstrapPath
@@ -187,9 +237,7 @@ jobs:
             throw 'Could not resolve the TDLib submodule commit.'
           }
 
-          $now = [DateTime]::UtcNow
-          $revision = ([int]$env:GITHUB_RUN_NUMBER % 65534) + 1
-          $version = '{0}.{1}.{2}.{3}' -f $now.Year, $now.Month, $now.Day, $revision
+          $version = [string]$env:UPSTREAM_VERSION
 
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "winui_commit=$winuiCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
@@ -434,6 +482,7 @@ jobs:
             version = $env:BUILD_VERSION
             tag     = $env:RELEASE_TAG
             commit  = $env:UPSTREAM_SHA
+            scheme  = 'upstream'
           }
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           $versionJson = $versionInfo | ConvertTo-Json -Depth 3
@@ -448,7 +497,7 @@ jobs:
           Upstream: https://github.com/TelegramMessenger/Unigram
           Branch: $env:UPSTREAM_BRANCH
           Commit: $env:UPSTREAM_SHA
-          Build version: $env:BUILD_VERSION
+          Upstream version: $env:BUILD_VERSION
           Source for this build: https://github.com/TelegramMessenger/Unigram/tree/$env:UPSTREAM_SHA
           License: GPL-3.0
 
@@ -497,6 +546,7 @@ jobs:
             version = $env:BUILD_VERSION
             tag     = $env:RELEASE_TAG
             commit  = $env:UPSTREAM_SHA
+            scheme  = 'upstream'
             asset   = 'Unigram-Portable-x64.zip'
             sha256  = $hash
           }
@@ -558,6 +608,7 @@ jobs:
           SHORT_SHA: ${{ needs.check.outputs.short_sha }}
           UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
           UPSTREAM_BRANCH: ${{ needs.check.outputs.branch }}
+          UPSTREAM_VERSION: ${{ needs.check.outputs.version }}
           BUILD_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
@@ -568,7 +619,7 @@ jobs:
 
           - Upstream: TelegramMessenger/Unigram (\`${UPSTREAM_BRANCH}\`)
           - Commit: [${UPSTREAM_SHA}](https://github.com/TelegramMessenger/Unigram/commit/${UPSTREAM_SHA})
-          - Build version: \`${BUILD_VERSION}\`
+          - Upstream version: \`${UPSTREAM_VERSION}\`
           - Runtime: self-contained, unpackaged WinUI 3
           - Start: extract and run the root \`Telegram.exe\`
           - Layout: root launcher \`Telegram.exe\`, app payload in \`app\\\`, preserved data in \`Data\\\`

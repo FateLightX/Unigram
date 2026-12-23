@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $Repository = 'FateLightX/Unigram'
-$ReleasePrefix = 'portable-auto-'
+$ReleasePattern = '^portable-auto-(\d+(?:\.\d+){1,3})$'
 $CheckIntervalHours = 6
 
 $Root = [System.IO.Path]::GetFullPath($Root)
@@ -66,6 +66,16 @@ function Get-MetadataVersion {
     catch {
         return $null
     }
+}
+
+function Get-MetadataScheme {
+    param($Metadata)
+
+    if ($null -eq $Metadata) {
+        return ''
+    }
+
+    return [string]$Metadata.scheme
 }
 
 function Save-UpdateState {
@@ -125,12 +135,14 @@ if (-not $CheckOnly -and -not $Offline) {
 
 $localMetadata = Read-JsonFile $VersionPath
 $localVersion = Get-MetadataVersion $localMetadata
+$localScheme = Get-MetadataScheme $localMetadata
+$localVersionCommit = [string]$localMetadata.commit
 if ($null -eq $localVersion) {
     $localVersion = [version]'0.0.0.0'
 }
 
 if ($CheckOnly -and $Offline) {
-    Write-Output "local=$localVersion"
+    Write-Output "local=$localVersion scheme=$localScheme"
     exit 0
 }
 
@@ -165,16 +177,46 @@ try {
         -Headers $headers `
         -TimeoutSec 20)
 
-    $release = $releases |
-        Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -like "$ReleasePrefix*" } |
-        Select-Object -First 1
+    $candidate = $null
+    foreach ($release in $releases) {
+        if ($release.draft -or $release.prerelease) {
+            continue
+        }
 
-    if ($null -eq $release) {
+        $match = [regex]::Match([string]$release.tag_name, $ReleasePattern)
+        if (-not $match.Success) {
+            continue
+        }
+
+        try {
+            $candidateVersion = [version]$match.Groups[1].Value
+        }
+        catch {
+            continue
+        }
+
+        $candidateCommit = ''
+        if ($null -ne $release.target_commitish -and [string]$release.target_commitish -match '^[0-9a-fA-F]{40}$') {
+            $candidateCommit = [string]$release.target_commitish
+        }
+
+        if ($null -eq $candidate -or $candidateVersion -gt $candidate.Version -or
+            ($candidateVersion -eq $candidate.Version -and $candidateCommit -eq $localVersionCommit)) {
+            $candidate = [pscustomobject]@{
+                Release = $release
+                Version = $candidateVersion
+                Commit  = $candidateCommit
+            }
+        }
+    }
+
+    if ($null -eq $candidate) {
         if ($CheckOnly) { Write-Output "local=$localVersion remote=none" }
         else { Save-UpdateState $localVersion }
         exit 0
     }
 
+    $release = $candidate.Release
     $assets = @($release.assets)
     $versionAsset = $assets | Where-Object { $_.name -eq 'version.json' -and $_.state -eq 'uploaded' } | Select-Object -First 1
     $packageAsset = $assets | Where-Object { $_.name -eq 'Unigram-Portable-x64.zip' -and $_.state -eq 'uploaded' } | Select-Object -First 1
@@ -191,8 +233,9 @@ try {
         -Headers $headers `
         -TimeoutSec 20
     $remoteVersion = Get-MetadataVersion $remoteMetadata
+    $remoteScheme = Get-MetadataScheme $remoteMetadata
 
-    if ($null -eq $remoteVersion) {
+    if ($null -eq $remoteVersion -or $remoteVersion -ne $candidate.Version -or $remoteScheme -ne 'upstream') {
         if ($CheckOnly) { Write-Output "local=$localVersion remote=invalid tag=$($release.tag_name)" }
         else { Save-UpdateState $localVersion }
         exit 0
@@ -203,7 +246,17 @@ try {
         exit 0
     }
 
-    if ($remoteVersion -le $localVersion) {
+    if ($localScheme -eq 'upstream') {
+        $localCommit = [string]$localMetadata.commit
+        $remoteCommit = [string]$remoteMetadata.commit
+        if ($remoteVersion -le $localVersion -and $remoteCommit -eq $localCommit) {
+            Save-UpdateState $localVersion
+            exit 0
+        }
+    }
+
+    if ($localScheme -ne 'upstream' -and $remoteVersion -eq $localVersion -and
+        ([string]$remoteMetadata.commit -eq [string]$localMetadata.commit)) {
         Save-UpdateState $localVersion
         exit 0
     }
@@ -258,9 +311,10 @@ try {
         throw 'Downloaded package does not contain the expected app payload.'
     }
 
-    $stagedVersion = Get-MetadataVersion (Read-JsonFile (Join-Path $stagedApp 'version.json'))
-    if ($null -eq $stagedVersion -or $stagedVersion -ne $remoteVersion) {
-        throw 'Downloaded package version does not match the release metadata.'
+    $stagedMetadata = Read-JsonFile (Join-Path $stagedApp 'version.json')
+    $stagedVersion = Get-MetadataVersion $stagedMetadata
+    if ($null -eq $stagedVersion -or $stagedVersion -ne $remoteVersion -or (Get-MetadataScheme $stagedMetadata) -ne 'upstream') {
+        throw 'Downloaded package version or scheme does not match the release metadata.'
     }
 
     if (Test-Path -LiteralPath $OldAppDirectory) {
